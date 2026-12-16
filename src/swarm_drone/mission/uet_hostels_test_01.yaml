@@ -1,0 +1,61 @@
+# Mission file: UET Taxila hostels test area (SITL, 3 drones).
+# Format: plan v4, section 3. Loaded and checked by swarm_drone/mission_loader.py;
+# any invalid or placeholder value stops the mission before take-off.
+# Check it by hand with:  ros2 run swarm_drone mission_check <path to this file>
+#
+# Every field has a concrete value. Fields marked "optional" may be left out and
+# the loader then uses the stated default. Units are in the key names.
+mission_id: uet_hostels_test_01          # must equal this file's name
+frame_id: map                            # ENU (x East, y North, z Up), metres, origin below
+
+origin:                                  # shared ENU origin = home point
+  lat: 33.770310
+  lon: 72.823449
+  alt_amsl_m: 520.0                      # ground elevation at the origin, metres AMSL.
+                                         # ASSUMED value for SITL: start every drone with
+                                         #   sim_vehicle.py --custom-location=<lat>,<lon>,520,<hdg>
+                                         # Replace with a surveyed / DEM value before hardware.
+
+# Altitude reference: every *_alt_m / *_ceiling_m below is metres above the ground
+# at the origin (above origin.alt_amsl_m), which is the map frame's z. In SITL all
+# homes are at 520 m, so a drone's height above its own home equals its map z.
+# MAVROS global_position/global altitude is above the WGS-84 ellipsoid, not AMSL:
+# convert with one geoid model, or use relative altitude, before comparing.
+altitude_ref: origin_ground
+survey_alt_m: 30.0                       # all drones survey at this height
+rtl_alt_m: 40.0
+geofence_ceiling_m: 50.0
+
+boundary_gps:                            # perimeter order; do not repeat the first point
+  - [33.771038, 72.824142]  # A
+  - [33.769769, 72.825923]  # B
+  - [33.768636, 72.825506]  # C
+  - [33.768330, 72.823329]  # D
+obstacles_gps: []                        # optional; list of GPS polygons, default none
+
+drones: [uav1, uav2, uav3]               # the number after "uav" is the drone ID and SITL sysid
+cruise_speed_mps: 5.0
+
+# ASSUMED camera: 60 deg horizontal FOV, 640 x 480. Must match the Gazebo camera SDF.
+# Footprint at 30 m: 2 * 30 * tan(30 deg) = 34.6 m wide, x 480/640 = 26.0 m deep.
+camera: {hfov_deg: 60.0, width_px: 640, height_px: 480, overlap: 0.2}
+cell_size_m: 20.0                        # optional; default = short footprint side x (1 - overlap)
+                                         # = 26.0 x 0.8 = 20.8, rounded down to 20 m
+strip_max_length_m: 120.0                # 6 cells; the longest edge (D-A) is ~310 m
+priority: {}                             # optional; strip_id -> 0..1, default 0.0
+coverage_min_fraction: 0.9
+
+energy: {reserve_pct: 25.0, use_pct_per_km: 10.0}
+                                         # use_pct_per_km is ASSUMED: calibrate it from one SITL flight
+bid_weights: {travel: 0.4, path: 0.3, battery: 0.2, priority: 0.1}   # must sum to 1
+
+# Timing order (checked by the loader):
+#   heartbeat.period_s < heartbeat.suspect_timeout_s < agreement.ack_timeout_s
+#     < heartbeat.timeout_s <= agreement.lease_s
+#   partition.plan_confirm_timeout_s < heartbeat.timeout_s < agreement.lease_s
+agreement: {bid_window_s: 1.0, ack_timeout_s: 2.0, lease_s: 6.0}
+heartbeat: {period_s: 0.5, suspect_timeout_s: 1.5, suspect_after_missed_acks: 2, timeout_s: 5.0}
+partition: {plan_confirm_timeout_s: 3.0, hold_max_s: 30.0}
+safety: {d_min_m: 5.0, d_warn_m: 10.0, horizon_s: 5.0, rate_hz: 10,
+         stale_after_s: 1.0, v_max_mps: 6.0, escape_climb_m: 5.0,
+         block_timeout_s: 10.0}

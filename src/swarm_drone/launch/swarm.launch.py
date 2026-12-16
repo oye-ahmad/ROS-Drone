@@ -13,6 +13,7 @@ from launch_ros.actions import Node
 
 def make_drones(context):
     n = int(LaunchConfiguration('num_drones').perform(context))
+    mission = LaunchConfiguration('mission_file').perform(context)
     apm = os.path.join(get_package_share_directory('mavros'), 'launch', 'apm.launch')
     actions = []
     for i in range(1, n + 1):
@@ -29,7 +30,8 @@ def make_drones(context):
             ),
             Node(package='swarm_drone', executable='swarm_agent', namespace=ns,
                  output='screen',
-                 parameters=[{'drone_id': i, 'num_drones': n}]),
+                 parameters=[{'drone_id': i, 'num_drones': n,
+                              'mission_file': mission}]),
         ]))
     return actions
 
@@ -37,5 +39,7 @@ def make_drones(context):
 def generate_launch_description():
     return LaunchDescription([
         DeclareLaunchArgument('num_drones', default_value='3'),
+        DeclareLaunchArgument('mission_file', default_value='',
+                              description='mission YAML; every agent loads and checks it'),
         OpaqueFunction(function=make_drones),
     ])
