@@ -12,8 +12,10 @@ setup(
         ('share/ament_index/resource_index/packages', ['resource/' + package_name]),
         ('share/' + package_name, ['package.xml']),
         (os.path.join('share', package_name, 'launch'), glob('launch/*.launch.py')),
+        (os.path.join('share', package_name, 'mission'), glob('mission/*.yaml')),
     ],
-    install_requires=['setuptools'],
+    install_requires=['setuptools', 'PyYAML'],
+    tests_require=['pytest'],
     zip_safe=True,
     maintainer='UAV Swarm Team',
     maintainer_email='you@example.com',
@@ -23,6 +25,7 @@ setup(
         'console_scripts': [
             'single_drone = swarm_drone.single_drone:main',
             'swarm_agent = swarm_drone.swarm_agent:main',
+            'mission_check = swarm_drone.mission_loader:main',
         ],
     },
 )

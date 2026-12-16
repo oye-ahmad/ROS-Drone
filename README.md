@@ -82,8 +82,13 @@ ROS_Drone/                       # the repo root is the colcon workspace
     └── swarm_drone/             # ament_python: the flight nodes
         ├── swarm_drone/
         │   ├── drone_base.py    # shared MAVROS plumbing (topics, non-blocking services, setpoints)
+        │   ├── geo.py           # WGS84 -> shared ENU map frame, polygon checks
+        │   ├── mission_loader.py # load + validate the mission YAML, log its settings
         │   ├── single_drone.py  # step 1: GUIDED → arm → take off → square → land
         │   └── swarm_agent.py   # step 2: one decentralised agent, run once per drone
+        ├── mission/
+        │   └── uet_hostels_test_01.yaml # UET hostels test area (plan v4 format)
+        ├── test/test_mission_loader.py  # unit tests for the mission loader
         ├── launch/
         │   ├── single_drone.launch.py   # MAVROS /uav1 + single_drone
         │   └── swarm.launch.py          # N × (MAVROS /uavN + swarm_agent /uavN)
@@ -117,6 +122,7 @@ ROS_Drone/                       # the repo root is the colcon workspace
 | `safe_dist` / `vertical_safe` | 5.0 / 2.0 m | separation rule |
 | `peer_timeout` | 3.0 s | silence after which a peer counts as lost |
 | `battery_min` | 25 % | land below this |
+| `mission_file` | empty | mission YAML to load, check and log ([6.1](#61-mission-file)); empty = test square |
 
 ---
 
@@ -202,6 +208,33 @@ ros2 topic echo /swarm/states --field phase         # phases of all drones
 ```bash
 for i in 1 2 3; do ros2 service call /uav$i/mavros/set_mode mavros_msgs/srv/SetMode "{custom_mode: 'LAND'}"; done
 ```
+
+### 6.1 Mission file
+
+A mission is one YAML file shared by every agent: `src/swarm_drone/mission/uet_hostels_test_01.yaml` is the UET hostels test area (format from plan v4, section 3). Every value is concrete; `cell_size_m`, `priority` and `obstacles_gps` are optional and fall back to the defaults written next to them.
+
+- **Map frame:** ENU (x East, y North, z Up) about `origin`, `frame_id: map`.
+- **Altitude:** every `*_alt_m` is metres above the ground at the origin (`origin.alt_amsl_m`). Start every SITL drone with that same home altitude, e.g. `--custom-location=33.770310,72.823449,520,0`, so each drone's height above its own home equals its map z.
+- **Cell size:** from the camera footprint at `survey_alt_m`, short side × (1 − overlap); the loader refuses a larger `cell_size_m`.
+- **Assumed values** to replace before trusting results: ground elevation 520 m (check against a DEM), the 60° / 640×480 camera (must match the Gazebo camera SDF), and `energy.use_pct_per_km: 10` (calibrate from one SITL flight).
+
+Check a file by hand (prints every setting, exit code 1 if it is refused):
+```bash
+ros2 run swarm_drone mission_check src/swarm_drone/mission/uet_hostels_test_01.yaml
+```
+Give it to the swarm; each agent loads it, logs every setting, and refuses to start if the file is invalid or does not list its own `uavN`:
+```bash
+ros2 launch swarm_drone swarm.launch.py num_drones:=3 \
+    mission_file:=$(ros2 pkg prefix swarm_drone)/share/swarm_drone/mission/uet_hostels_test_01.yaml
+```
+The loader refuses missing or duplicate points, a repeated closing point, out-of-range GPS, a vertex more than 2 km from the origin (swapped lat/lon), a boundary that crosses itself, a mission_id that differs from the file name, bad drone names, unknown keys (typos), placeholder values such as `<set per mission>`, altitudes above the geofence ceiling, a cell larger than the camera allows, bid weights that do not sum to 1, and timing out of order:
+`heartbeat.period_s < suspect_timeout_s < ack_timeout_s < heartbeat.timeout_s <= lease_s` and `plan_confirm_timeout_s < heartbeat.timeout_s < lease_s`.
+
+Unit tests (no ROS needed):
+```bash
+cd src/swarm_drone && python3 -m pytest test/ -q
+```
+Without `mission_file` the agents fly the old test square, as before.
 
 ---
 

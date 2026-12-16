@@ -18,6 +18,7 @@ from std_msgs.msg import Empty
 from swarm_interfaces.msg import DroneState
 
 from swarm_drone.drone_base import DroneBase
+from swarm_drone.mission_loader import MissionError, load_mission, log_mission
 
 PHASES = ['BOOT', 'READY', 'ARMING', 'TAKEOFF', 'AT_LAYER', 'MISSION',
           'RETURN', 'LANDING', 'LANDED']
@@ -46,7 +47,9 @@ class SwarmAgent(DroneBase):
         p('vertical_safe', 2.0)      # vertical metres
         p('peer_timeout', 3.0)       # seconds without a message = peer lost
         p('battery_min', 25.0)       # percent, land below this
+        p('mission_file', '')        # mission YAML; empty = no mission (test square only)
         g = self.get_parameter
+        self.mission = self.load_mission_file(str(g('mission_file').value))
         self.id = int(g('drone_id').value)
         self.n = int(g('num_drones').value)
         self.layer = float(g('layer_alt').value) or 8.0 + 3.0 * (self.id - 1)
@@ -71,6 +74,24 @@ class SwarmAgent(DroneBase):
         self.create_timer(0.1, self.loop)
         self.create_timer(0.2, self.broadcast)
         self.get_logger().info(f'agent {self.id}/{self.n} up, layer {self.layer:.0f} m')
+
+    def load_mission_file(self, path):
+        """Load and log the mission. A bad file stops the agent before it can arm."""
+        if not path:
+            self.get_logger().info('no mission_file set: flying the test square only')
+            return None
+        try:
+            mission = load_mission(path)
+        except MissionError as exc:
+            for err in exc.errors:
+                self.get_logger().error(f'mission {path}: {err}')
+            raise SystemExit(f'mission file refused: {path}') from exc
+        log_mission(mission, self.get_logger().info)
+        name = f'uav{self.id}'
+        if name not in mission.drones:
+            self.get_logger().error(f'{name} is not in the mission drones {list(mission.drones)}')
+            raise SystemExit(f'{name} not in mission {mission.mission_id}')
+        return mission
 
     # ---------- swarm messages ----------
     def on_peer(self, msg):
@@ -202,7 +223,11 @@ class SwarmAgent(DroneBase):
 
 def main(args=None):
     rclpy.init(args=args)
-    node = SwarmAgent()
+    try:
+        node = SwarmAgent()
+    except SystemExit:
+        rclpy.try_shutdown()
+        raise
     try:
         rclpy.spin(node)
     except KeyboardInterrupt:
