@@ -15,9 +15,9 @@ from typing import Callable, Dict, List, Optional, Tuple
 
 import yaml
 
-from swarm_drone.geo import geodetic_to_enu, polygon_area, self_intersections
+from swarm_drone.geo import polygon_area, self_intersections
+from swarm_drone.geo_frame import FRAME_ID, MapFrame
 
-FRAME_ID = 'map'
 ALTITUDE_REFS = ('origin_ground',)
 MAX_VERTEX_DISTANCE_M = 2000.0   # a vertex further than this from the origin is a typo
 MIN_CELL_SIZE_M = 1.0
@@ -150,11 +150,25 @@ class Mission:
     def max_cell_size_m(self):
         return self.camera.max_cell_size(self.survey_alt_m)
 
+    @property
+    def map_frame(self):
+        """The shared ENU map frame about the mission origin."""
+        return MapFrame.from_origin(self.origin)
+
     def to_enu(self, lat, lon, alt_amsl=None):
         """GPS -> shared map frame. alt_amsl defaults to the origin ground."""
-        a = self.origin.alt_amsl_m if alt_amsl is None else alt_amsl
-        o = self.origin
-        return geodetic_to_enu(lat, lon, a, o.lat, o.lon, o.alt_amsl_m)
+        return self.map_frame.to_map(lat, lon, alt_amsl)
+
+    @property
+    def side_lengths_m(self):
+        """Length of each boundary side in the map frame, side i = vertex i -> i+1."""
+        b = self.boundary_enu
+        return tuple(math.dist(b[i], b[(i + 1) % len(b)]) for i in range(len(b)))
+
+    @property
+    def vertex_labels(self):
+        """A, B, C, ... for the boundary vertices (then P26, P27, ... past Z)."""
+        return tuple(chr(65 + i) if i < 26 else f'P{i}' for i in range(len(self.boundary_enu)))
 
 
 # ---------------------------------------------------------------------------
@@ -255,8 +269,8 @@ def _polygon(errs, raw, name, origin):
         seen.setdefault(p, i)
     if origin is None or not ok:
         return None, None
-    enu = [geodetic_to_enu(lat, lon, origin.alt_amsl_m, origin.lat, origin.lon,
-                           origin.alt_amsl_m)[:2] for lat, lon in pts]
+    frame = MapFrame.from_origin(origin)
+    enu = [frame.to_map(lat, lon)[:2] for lat, lon in pts]
     for i, (e, n) in enumerate(enu):
         d = math.hypot(e, n)
         if d > MAX_VERTEX_DISTANCE_M:
@@ -523,7 +537,8 @@ def summary_lines(m: Mission) -> List[str]:
     """Human-readable settings, one per line, for the log."""
     c, g, h, p, s = m.camera, m.agreement, m.heartbeat, m.partition, m.safety
     fw, fd = c.footprint(m.survey_alt_m)
-    corners = ', '.join(f'({e:.1f}, {n:.1f})' for e, n in m.boundary_enu)
+    lab = m.vertex_labels
+    corners = ', '.join(f'{lab[i]} ({e:.1f}, {n:.1f})' for i, (e, n) in enumerate(m.boundary_enu))
     cell_note = 'default' if m.cell_size_defaulted else 'set'
     return [
         f'mission {m.mission_id} loaded from {m.source}',
@@ -531,7 +546,9 @@ def summary_lines(m: Mission) -> List[str]:
         f'frame {m.frame_id} (ENU)',
         f'altitude ref {m.altitude_ref} (metres above origin ground): survey {m.survey_alt_m:g} m, '
         f'RTL {m.rtl_alt_m:g} m, geofence ceiling {m.geofence_ceiling_m:g} m',
-        f'boundary {len(m.boundary_enu)} points, area {m.area_m2:.0f} m^2, ENU: {corners}',
+        f'boundary {len(m.boundary_enu)} points, area {m.area_m2:.0f} m^2, map ENU: {corners}',
+        'sides ' + ', '.join(f'{lab[i]}-{lab[(i + 1) % len(lab)]} {d:.1f} m'
+                             for i, d in enumerate(m.side_lengths_m)),
         f'obstacles {len(m.obstacles_gps)}',
         f'drones {", ".join(m.drones)}, cruise {m.cruise_speed_mps:g} m/s',
         f'camera {c.hfov_deg:g} x {c.vfov_deg:.1f} deg ({c.width_px}x{c.height_px}), footprint at '
@@ -558,20 +575,78 @@ def log_mission(m: Mission, log: Optional[Callable[[str], None]] = None):
         log(line)
 
 
+def plot_mission(m: Mission, path: str):
+    """Save a picture of the boundary and obstacles in the map frame, for review."""
+    try:
+        import matplotlib
+        matplotlib.use('Agg')
+        import matplotlib.pyplot as plt
+    except ImportError as exc:
+        raise RuntimeError('--plot needs matplotlib: sudo apt install python3-matplotlib') from exc
+    frame = m.map_frame
+    fig, ax = plt.subplots(figsize=(7, 7))
+    xs = [p[0] for p in m.boundary_enu] + [m.boundary_enu[0][0]]
+    ys = [p[1] for p in m.boundary_enu] + [m.boundary_enu[0][1]]
+    ax.fill(xs, ys, color='#4c78a8', alpha=0.15)
+    ax.plot(xs, ys, color='#4c78a8', lw=2, label=f'boundary ({m.area_m2:.0f} m²)')
+    lab = m.vertex_labels
+    for i, (x, y) in enumerate(m.boundary_enu):
+        ax.plot(x, y, 'o', color='#4c78a8')
+        ax.annotate(f'{lab[i]} ({x:.1f}, {y:.1f})', (x, y), textcoords='offset points',
+                    xytext=(6, 6), fontsize=9)
+        nx, ny = m.boundary_enu[(i + 1) % len(m.boundary_enu)]
+        ax.annotate(f'{m.side_lengths_m[i]:.1f} m', ((x + nx) / 2, (y + ny) / 2),
+                    fontsize=8, color='#555555', ha='center', va='center',
+                    bbox=dict(boxstyle='round,pad=0.15', fc='white', ec='none', alpha=0.8))
+    for k, poly in enumerate(m.obstacles_gps):
+        pts = [frame.to_map(lat, lon)[:2] for lat, lon in poly]
+        pts.append(pts[0])
+        ax.fill([p[0] for p in pts], [p[1] for p in pts], color='#e45756', alpha=0.4,
+                label='obstacle' if k == 0 else None)
+    ax.plot(0, 0, 'k+', ms=14, mew=2, label='origin (0, 0)')
+    ax.set_aspect('equal')
+    ax.grid(True, alpha=0.3)
+    ax.set_xlabel('x East (m)')
+    ax.set_ylabel('y North (m)')
+    ax.set_title(f'{m.mission_id}: frame "{m.frame_id}" (ENU), cell {m.cell_size_m:g} m')
+    ax.legend(loc='best', fontsize=8)
+    fig.tight_layout()
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
+    return path
+
+
 def main(argv=None):
-    """mission_check: validate one or more mission files; exit 1 if any is invalid."""
-    argv = sys.argv[1:] if argv is None else argv
-    if not argv:
-        print('usage: mission_check MISSION.yaml [...]', file=sys.stderr)
-        return 2
+    """mission_check: validate mission files; exit 1 if any is invalid.
+
+    mission_check MISSION.yaml [...] [--plot [OUT.png]]
+    --plot saves <mission_id>_map.png (or OUT.png for a single file) in the
+    current folder: the converted boundary in the map frame, for review.
+    """
+    import argparse
+    parser = argparse.ArgumentParser(prog='mission_check', description=main.__doc__.splitlines()[0])
+    parser.add_argument('missions', nargs='+', metavar='MISSION.yaml')
+    parser.add_argument('--plot', nargs='?', const='', default=None, metavar='OUT.png',
+                        help='save a picture of the converted polygon')
+    args = parser.parse_args(sys.argv[1:] if argv is None else argv)
     status = 0
-    for path in argv:
+    for path in args.missions:
         try:
-            log_mission(load_mission(path))
-            print('OK')
+            m = load_mission(path)
         except MissionError as exc:
             print(exc, file=sys.stderr)
             status = 1
+            continue
+        log_mission(m)
+        if args.plot is not None:
+            out = args.plot if args.plot and len(args.missions) == 1 else f'{m.mission_id}_map.png'
+            try:
+                print(f'plot saved to {plot_mission(m, out)}')
+            except RuntimeError as exc:
+                print(exc, file=sys.stderr)
+                status = 1
+                continue
+        print('OK')
     return status
 
 

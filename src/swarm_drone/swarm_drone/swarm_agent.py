@@ -14,6 +14,7 @@ There is no leader. Each agent:
 import math
 
 import rclpy
+from geometry_msgs.msg import PoseStamped
 from std_msgs.msg import Empty
 from swarm_interfaces.msg import DroneState
 
@@ -48,10 +49,14 @@ class SwarmAgent(DroneBase):
         p('peer_timeout', 3.0)       # seconds without a message = peer lost
         p('battery_min', 25.0)       # percent, land below this
         p('mission_file', '')        # mission YAML; empty = no mission (test square only)
+        p('home_alt_offset_m', 0.0)  # this drone's home ground minus the origin ground (SITL: 0)
         g = self.get_parameter
-        self.mission = self.load_mission_file(str(g('mission_file').value))
         self.id = int(g('drone_id').value)
         self.n = int(g('num_drones').value)
+        self.mission = self.load_mission_file(str(g('mission_file').value))
+        self.frame = self.mission.map_frame if self.mission else None
+        self.home_alt_offset = float(g('home_alt_offset_m').value)
+        self.map_logged = False
         self.layer = float(g('layer_alt').value) or 8.0 + 3.0 * (self.id - 1)
         side = float(g('square_size').value)
         self.tol = float(g('wp_tolerance').value)
@@ -69,6 +74,7 @@ class SwarmAgent(DroneBase):
         self.peers = {}              # id -> (DroneState, time received)
 
         self.state_pub = self.create_publisher(DroneState, '/swarm/states', 10)
+        self.map_pub = self.create_publisher(PoseStamped, 'map_pose', 10)   # /uavN/map_pose
         self.create_subscription(DroneState, '/swarm/states', self.on_peer, 10)
         self.create_subscription(Empty, '/swarm/start', self.on_start, 10)
         self.create_timer(0.1, self.loop)
@@ -119,6 +125,17 @@ class SwarmAgent(DroneBase):
     def rel_alt(self):
         return self.xyz()[2] - self.home[2] if self.home else 0.0
 
+    def map_position(self):
+        """This drone's (x, y, z) in the shared map frame, or None.
+
+        x, y come from the GPS fix; z is the height above the origin ground:
+        height above own home (local_position) + home_alt_offset_m. MAVROS's GPS
+        altitude is not used, because it is above the ellipsoid, not AMSL."""
+        if self.frame is None or self.gps is None or self.pose is None or self.home is None:
+            return None
+        alt_amsl = self.mission.origin.alt_amsl_m + self.home_alt_offset + self.rel_alt()
+        return self.frame.to_map(self.gps.latitude, self.gps.longitude, alt_amsl)
+
     def broadcast(self):
         m = DroneState()
         m.header.stamp = self.get_clock().now().to_msg()
@@ -132,9 +149,34 @@ class SwarmAgent(DroneBase):
             m.longitude = self.gps.longitude
         if self.pose is not None:
             m.rel_alt = float(self.rel_alt())
+        pos = self.map_position()
+        if pos is not None:
+            m.map_valid = True
+            m.map_x, m.map_y, m.map_z = (float(v) for v in pos)
+            self.publish_map_pose(pos, m.header.stamp)
         m.battery_pct = float(self.battery)
         m.holding = self.hold_at is not None
         self.state_pub.publish(m)
+
+    def publish_map_pose(self, pos, stamp):
+        sp = PoseStamped()
+        sp.header.stamp = stamp
+        sp.header.frame_id = self.frame.frame_id
+        sp.pose.position.x, sp.pose.position.y, sp.pose.position.z = (float(v) for v in pos)
+        sp.pose.orientation.w = 1.0
+        self.map_pub.publish(sp)
+        if not self.map_logged:
+            self.map_logged = True
+            self.get_logger().info(f'map position ({pos[0]:.2f}, {pos[1]:.2f}, {pos[2]:.2f}) m '
+                                   f'in frame "{self.frame.frame_id}"')
+
+    def separation(self, m):
+        """(horizontal, vertical) metres to peer m: shared map frame when both have it."""
+        pos = self.map_position()
+        if pos is not None and m.map_valid:
+            return math.hypot(m.map_x - pos[0], m.map_y - pos[1]), abs(m.map_z - pos[2])
+        d = ground_distance(self.gps.latitude, self.gps.longitude, m.latitude, m.longitude)
+        return d, abs(self.rel_alt() - m.rel_alt)
 
     def conflict(self):
         """True if a peer with right of way (lower id) is too close in 3-D."""
@@ -143,8 +185,8 @@ class SwarmAgent(DroneBase):
         for m in self.live_peers():
             if m.drone_id > self.id or m.phase not in AIRBORNE:
                 continue
-            d = ground_distance(self.gps.latitude, self.gps.longitude, m.latitude, m.longitude)
-            if d < self.safe and abs(self.rel_alt() - m.rel_alt) < self.vsafe:
+            d, dz = self.separation(m)
+            if d < self.safe and dz < self.vsafe:
                 return True
         return False
 
