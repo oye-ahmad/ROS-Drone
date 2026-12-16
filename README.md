@@ -4,7 +4,9 @@
 > (Department of Computer Engineering, UET Taxila · industry partner SkyTech).
 > Stack: **ROS 2 Humble · MAVROS · ArduPilot Copter SITL · QGroundControl** · Python 3
 
-**Status (2 Dec 2026):** 3 drones flew a full mission in ArduPilot SITL, each controlled by its own identical ROS 2 node, with **no central controller**. All 3 armed, waited for each other at their altitude layers, flew 4/4 waypoints, and landed and disarmed.
+**Status (16 Dec 2026):** coverage plan steps 1 and 2 are in: every agent loads and checks one shared [mission file](#61-mission-file) and reports its position in one [shared map frame](#62-shared-map-frame). Coverage cells and strips come next.
+
+**Earlier (2 Dec 2026):** 3 drones flew a full mission in ArduPilot SITL, each controlled by its own identical ROS 2 node, with **no central controller**. All 3 armed, waited for each other at their altitude layers, flew 4/4 waypoints, and landed and disarmed.
 
 ---
 
@@ -35,7 +37,19 @@ The FYP aims to build a swarm of 3 drones that covers an area together and detec
 | Spacing | Altitude layers + hold/evade in one script | Shared states + separation rules |
 | Detection | Tested separately | On board in flight, geo-tagged |
 
-This repo builds that target step by step. **Step 1** (done): fly one drone through ROS 2. **Step 2** (done): fly 3 drones, decentralised. Next comes the coverage/partition algorithm.
+This repo builds that target step by step. First milestones (done): fly one drone through ROS 2, then fly 3 drones, decentralised.
+
+The coverage work then follows the implementation plan (v4, section 7), one step at a time:
+
+| Plan step | What | Status |
+|---|---|---|
+| 1 | Mission YAML and validation rules | done ([6.1](#61-mission-file)) |
+| 2 | Common GPS → ENU conversion, one shared map frame | done ([6.2](#62-shared-map-frame)); SITL check below still to run |
+| 3 | Obstacle map, coverage cells, strips | next |
+| 4 | Bid cost, allocation rounds, claim/ACK messages | |
+| 5 | Fly assigned strips in SITL, camera-footprint coverage | |
+| 6 | ACTIVE/SUSPECT/LOST, lease expiry, regrouping, reallocation | |
+| 7 | Collision decision rule | |
 
 ---
 
@@ -55,12 +69,12 @@ This repo builds that target step by step. **Step 1** (done): fly one drone thro
 
 Every drone runs the **same** `swarm_agent` node in its own namespace. There is no leader. Each agent:
 
-- **broadcasts** its own `DroneState` (phase, armed, mode, GPS, height, battery) on `/swarm/states` and listens to the others,
+- **broadcasts** its own `DroneState` (phase, armed, mode, GPS, height, battery, and its position in the shared map frame) on `/swarm/states` and listens to the others,
 - **decides by itself** when to move on, using the same rules as its peers:
   - `READY` → waits for `/swarm/start` **and** for every peer to be READY,
   - `AT_LAYER` → waits until every live peer has reached its own altitude layer,
 - flies **its own task**: for now an 8 m square around its own home, at its own layer (8 / 11 / 14 m),
-- **holds** if a peer with right of way (lower id) is closer than 5 m horizontally and 2 m vertically,
+- **holds** if a peer with right of way (lower id) is closer than 5 m horizontally and 2 m vertically, measured in the shared map frame when a mission is loaded (GPS distance otherwise),
 - **ignores a lost peer**: messages older than 3 s, or a peer whose autopilot link is down, so one failed drone never blocks the others,
 - **lands** where it is if its battery drops below 25 %.
 
@@ -82,13 +96,16 @@ ROS_Drone/                       # the repo root is the colcon workspace
     └── swarm_drone/             # ament_python: the flight nodes
         ├── swarm_drone/
         │   ├── drone_base.py    # shared MAVROS plumbing (topics, non-blocking services, setpoints)
-        │   ├── geo.py           # WGS84 -> shared ENU map frame, polygon checks
+        │   ├── geo_frame.py     # MapFrame: GPS <-> shared map frame (ENU about the mission origin)
+        │   ├── geo.py           # polygon checks (area, self-crossing) in map metres
         │   ├── mission_loader.py # load + validate the mission YAML, log its settings
         │   ├── single_drone.py  # step 1: GUIDED → arm → take off → square → land
         │   └── swarm_agent.py   # step 2: one decentralised agent, run once per drone
         ├── mission/
         │   └── uet_hostels_test_01.yaml # UET hostels test area (plan v4 format)
-        ├── test/test_mission_loader.py  # unit tests for the mission loader
+        ├── test/                        # unit tests (no ROS needed)
+        │   ├── test_mission_loader.py
+        │   └── test_geo_frame.py
         ├── launch/
         │   ├── single_drone.launch.py   # MAVROS /uav1 + single_drone
         │   └── swarm.launch.py          # N × (MAVROS /uavN + swarm_agent /uavN)
@@ -103,6 +120,7 @@ ROS_Drone/                       # the repo root is the colcon workspace
 |---|---|---|
 | `/swarm/states` | `swarm_interfaces/DroneState` | every agent publishes and subscribes |
 | `/swarm/start` | `std_msgs/Empty` | ground → all agents |
+| `/uavN/map_pose` | `geometry_msgs/PoseStamped` (`frame_id: map`) | agent N, its position in the shared map frame (only with a mission file) |
 | `/uavN/mavros/state` | `mavros_msgs/State` | MAVROS → agent N |
 | `/uavN/mavros/local_position/pose` | `geometry_msgs/PoseStamped` | MAVROS → agent N |
 | `/uavN/mavros/global_position/global` | `sensor_msgs/NavSatFix` | MAVROS → agent N |
@@ -122,7 +140,8 @@ ROS_Drone/                       # the repo root is the colcon workspace
 | `safe_dist` / `vertical_safe` | 5.0 / 2.0 m | separation rule |
 | `peer_timeout` | 3.0 s | silence after which a peer counts as lost |
 | `battery_min` | 25 % | land below this |
-| `mission_file` | empty | mission YAML to load, check and log ([6.1](#61-mission-file)); empty = test square |
+| `mission_file` | empty | mission YAML to load, check and log ([6.1](#61-mission-file)); empty = test square, no map frame |
+| `home_alt_offset_m` | 0.0 m | this drone's home ground minus the origin ground; 0 in SITL ([6.2](#62-shared-map-frame)) |
 
 ---
 
@@ -133,7 +152,8 @@ Tested on Ubuntu 22.04 + ROS 2 Humble + ArduPilot SITL (ArduCopter 4.3.0-dev).
 ```bash
 # ROS 2 Humble must already be installed
 sudo apt update
-sudo apt install -y ros-humble-mavros ros-humble-mavros-extras python3-colcon-common-extensions
+sudo apt install -y ros-humble-mavros ros-humble-mavros-extras python3-colcon-common-extensions \
+                    python3-yaml python3-pytest python3-matplotlib   # matplotlib only for mission_check --plot
 wget https://raw.githubusercontent.com/mavlink/mavros/ros2/mavros/scripts/install_geographiclib_datasets.sh
 sudo bash ./install_geographiclib_datasets.sh
 echo "source /opt/ros/humble/setup.bash" >> ~/.bashrc && source ~/.bashrc
@@ -175,20 +195,23 @@ Expected log: `BOOT -> ARMING -> TAKEOFF -> MOVE`, `waypoint 1/4 … 4/4`, `LAND
 
 ## 6. Run: 3-drone decentralised swarm
 
-**Terminals 1–3: three SITL drones, 5 m apart**
+**Terminals 1–3: three SITL drones at the UET mission origin, 5 m apart going East**
 ```bash
 cd ~/ardupilot/ArduCopter
-sim_vehicle.py -v ArduCopter -I0 --sysid 1 --custom-location=-35.3632620,149.1652380,584,0 --console   # -> UDP 14550
-sim_vehicle.py -v ArduCopter -I1 --sysid 2 --custom-location=-35.3632620,149.1652931,584,0 --console   # -> UDP 14560
-sim_vehicle.py -v ArduCopter -I2 --sysid 3 --custom-location=-35.3632620,149.1653482,584,0 --console   # -> UDP 14570
+sim_vehicle.py -v ArduCopter -I0 --sysid 1 --custom-location=33.7703100,72.8234490,520,0 --console   # -> UDP 14550
+sim_vehicle.py -v ArduCopter -I1 --sysid 2 --custom-location=33.7703100,72.8235030,520,0 --console   # -> UDP 14560
+sim_vehicle.py -v ArduCopter -I2 --sysid 3 --custom-location=33.7703100,72.8235569,520,0 --console   # -> UDP 14570
 ```
+The homes are the mission origin and the points 5 m and 10 m East of it in the map frame, all at the origin's ground altitude (520 m), so every drone's height above its own home equals its map z. Keep the altitude the same as `origin.alt_amsl_m` in the mission file. (The 2 Dec flight in section 8 used the ArduPilot default site near Canberra, `-35.3632620,149.1652380,584`, with the same 5 m spacing; that still works without a mission file.)
 Do **not** add `--out=udp:...` for ports 14550/60/70: `-I N` already sends to 14550 + 10·N.
 
 **Terminal 4: MAVROS × 3 + agents × 3**
 ```bash
 cd ~/ROS_Drone && source install/setup.bash
-ros2 launch swarm_drone swarm.launch.py num_drones:=3
+ros2 launch swarm_drone swarm.launch.py num_drones:=3 \
+    mission_file:=$(ros2 pkg prefix swarm_drone)/share/swarm_drone/mission/uet_hostels_test_01.yaml
 ```
+Leave out `mission_file:=...` to fly the old test square without a mission or map frame.
 Wait until every agent logs `BOOT -> READY` (each needs a heartbeat and a GPS fix).
 
 **Terminal 5: start**
@@ -202,6 +225,7 @@ Press Ctrl+C once all three agents log `start received`. Sending it more than on
 ```bash
 ros2 topic list | grep mavros/state                 # /uav1, /uav2, /uav3
 ros2 topic echo /swarm/states --field phase         # phases of all drones
+ros2 topic echo /uav2/map_pose --field pose.position # drone 2 in the shared map frame
 ```
 
 **Emergency: land all drones**
@@ -213,15 +237,17 @@ for i in 1 2 3; do ros2 service call /uav$i/mavros/set_mode mavros_msgs/srv/SetM
 
 A mission is one YAML file shared by every agent: `src/swarm_drone/mission/uet_hostels_test_01.yaml` is the UET hostels test area (format from plan v4, section 3). Every value is concrete; `cell_size_m`, `priority` and `obstacles_gps` are optional and fall back to the defaults written next to them.
 
-- **Map frame:** ENU (x East, y North, z Up) about `origin`, `frame_id: map`.
+- **Map frame:** ENU (x East, y North, z Up) about `origin`, `frame_id: map` (see [6.2](#62-shared-map-frame)).
 - **Altitude:** every `*_alt_m` is metres above the ground at the origin (`origin.alt_amsl_m`). Start every SITL drone with that same home altitude, e.g. `--custom-location=33.770310,72.823449,520,0`, so each drone's height above its own home equals its map z.
 - **Cell size:** from the camera footprint at `survey_alt_m`, short side × (1 − overlap); the loader refuses a larger `cell_size_m`.
 - **Assumed values** to replace before trusting results: ground elevation 520 m (check against a DEM), the 60° / 640×480 camera (must match the Gazebo camera SDF), and `energy.use_pct_per_km: 10` (calibrate from one SITL flight).
 
-Check a file by hand (prints every setting, exit code 1 if it is refused):
+Check a file by hand (prints every setting, including the boundary in map coordinates, its area and side lengths; exit code 1 if it is refused):
 ```bash
 ros2 run swarm_drone mission_check src/swarm_drone/mission/uet_hostels_test_01.yaml
+ros2 run swarm_drone mission_check src/swarm_drone/mission/uet_hostels_test_01.yaml --plot uet_map.png
 ```
+`--plot` saves a picture of the converted boundary (corners, side lengths, origin, obstacles) in the map frame, to look over before a run. With no file name it writes `<mission_id>_map.png`.
 Give it to the swarm; each agent loads it, logs every setting, and refuses to start if the file is invalid or does not list its own `uavN`:
 ```bash
 ros2 launch swarm_drone swarm.launch.py num_drones:=3 \
@@ -230,11 +256,33 @@ ros2 launch swarm_drone swarm.launch.py num_drones:=3 \
 The loader refuses missing or duplicate points, a repeated closing point, out-of-range GPS, a vertex more than 2 km from the origin (swapped lat/lon), a boundary that crosses itself, a mission_id that differs from the file name, bad drone names, unknown keys (typos), placeholder values such as `<set per mission>`, altitudes above the geofence ceiling, a cell larger than the camera allows, bid weights that do not sum to 1, and timing out of order:
 `heartbeat.period_s < suspect_timeout_s < ack_timeout_s < heartbeat.timeout_s <= lease_s` and `plan_confirm_timeout_s < heartbeat.timeout_s < lease_s`.
 
-Unit tests (no ROS needed):
+Without `mission_file` the agents fly the old test square, as before.
+
+### 6.2 Shared map frame
+
+Each drone's `mavros/local_position` is measured from **its own** take-off point, so two drones' local positions can't be compared. With a mission file, every agent instead builds the same `MapFrame` (`geo_frame.py`) from the mission origin and uses it for everything shared:
+
+- **Frame:** ENU, x East, y North, z Up, metres, `frame_id: "map"`, origin = `origin` in the mission file. The conversion is the exact WGS84 geodetic → ECEF → ENU transform (the same one as GeographicLib's LocalCartesian and pymap3d; the tests check it against pymap3d). It is written out in plain Python, so the drones need no extra package.
+- **Boundary:** converted when the mission loads. The log shows each corner in map metres, the area and every side length. For the UET area: A (64.2, 80.8), B (229.2, −60.0), C (190.6, −185.7), D (−11.1, −219.6); area 42 101 m²; sides A-B 216.9 m, B-C 131.5 m, C-D 204.5 m, D-A 309.7 m.
+- **Drone positions:** x and y come from the drone's GPS fix. z is its height above its own home (from `local_position`) plus `home_alt_offset_m`, i.e. height above the origin ground. MAVROS's GPS altitude is not used for z, because it is above the WGS84 ellipsoid, not above sea level. Each agent publishes this on `/uavN/map_pose` and in the `map_x / map_y / map_z` fields of `DroneState` (`map_valid` is false until the drone has a GPS fix).
+![UET boundary in the map frame](docs/uet_hostels_test_01_map.png)
+
+- **Accuracy:** GPS → map → GPS returns the same point to well under a millimetre. Over this ~300 m area, flat map distances differ from true ground distances by under 5 cm.
+
+**SITL check (to run):** start the three drones with the commands in section 6, launch with the mission file, and leave them on the ground. Expected:
+```bash
+ros2 topic echo /uav1/map_pose --field pose.position --once   # x ~ 0,  y ~ 0, z ~ 0
+ros2 topic echo /uav2/map_pose --field pose.position --once   # x ~ 5,  y ~ 0, z ~ 0
+ros2 topic echo /uav3/map_pose --field pose.position --once   # x ~ 10, y ~ 0, z ~ 0
+```
+SITL's simulated GPS adds some noise, so allow about ±0.5 m.
+
+### 6.3 Unit tests (no ROS needed)
+
 ```bash
 cd src/swarm_drone && python3 -m pytest test/ -q
 ```
-Without `mission_file` the agents fly the old test square, as before.
+They cover the mission loader (the UET file loads, each kind of bad file is refused, optional fields default) and the map frame (origin is (0, 0, 0), round trips stay within a centimetre, A–D side lengths match an independent distance calculation, every agent gets identical coordinates, the SITL homes come out 5 m apart). The pymap3d / GeographicLib / matplotlib comparisons run only when those packages are installed.
 
 ---
 
@@ -308,15 +356,17 @@ Lessons carried over from the earlier MAVSDK swarm work:
 **Known issues / limits**
 
 - The mission is a fixed test square per drone. There is no coverage planning yet.
-- Each drone's waypoints are relative to its **own** home. A shared map frame (from each drone's home GPS) is needed before drones can share one area.
-- Separation is a simple "lower id has right of way → hold" rule, based on GPS distance and height difference.
+- The test square is still flown relative to each drone's **own** home. The shared map frame exists (plan step 2), but no task uses it for waypoints yet; that starts with the coverage strips.
+- Separation is a simple "lower id has right of way → hold" rule, using map-frame distance when a mission is loaded. The full collision rule is plan step 7.
+- Map z assumes every drone's home ground is at the origin's altitude unless `home_alt_offset_m` is set (true in SITL; needs a surveyed value per drone for hardware).
+- Assumed values in the mission file (520 m ground, the 60° camera, 10 %/km battery use) still need checking.
 - The start still comes from the ground once (`/swarm/start`). After that the ground has no role.
 
 **Next steps**
 
-1. **Drone-loss test:** close one SITL terminal while the drones climb or fly, and check that the other two stop waiting for it and finish (the `peer_timeout` + `connected` logic).
-2. **Shared map frame:** convert every drone's home GPS into one ENU frame so all drones agree on where map point (x, y) is.
-3. **Decentralised partition + coverage (the proposed algorithm):** every drone runs the same deterministic partition (e.g. DARP) on the same inputs (map + live drones from `/swarm/states`), plans BCD inside its own region, and re-partitions the uncovered area when a drone is lost.
+1. **Run the step 2 SITL check** in [6.2](#62-shared-map-frame): three drones on the ground report x ≈ 0, 5, 10 m in the one map.
+2. **Plan step 3:** obstacle map, coverage cells from the camera footprint, strips.
+3. **Plan steps 4–7: decentralised strip auction** (the proposed method): bids on whole-route cost, claim/ACK agreement, camera-confirmed coverage, reassignment after a drone loss, and the collision rule. Compared against nearest-drone assignment as the baseline.
 4. **Compare against the BCD baseline** (99.2 % coverage, 2:39 mission in the earlier MAVSDK work) on coverage, overlap and mission time.
 5. **Gazebo + camera + YOLOv8** (TensorRT FP16) per drone, with geo-tagged detections on `/swarm/detections`.
 6. **Hardware:** Jetson Xavier NX (ROS 2 Humble in Docker on JetPack 5), MAVROS over serial to Pixhawk + Here3, hexacopter frames, flight tests with SkyTech.

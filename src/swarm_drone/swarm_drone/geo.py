@@ -1,39 +1,8 @@
-"""Geodetic helpers shared by every agent.
+"""2-D polygon helpers for map-frame geometry (metres).
 
-Every drone must convert GPS to the shared map frame with this same code, so
-that all agents agree on where the boundary, the cells and each other are.
-Frame: ROS ENU, x = East, y = North, z = Up, metres, origin = mission origin.
+GPS <-> map conversion lives in geo_frame.py.
 """
 import math
-
-# WGS84 ellipsoid
-_A = 6378137.0
-_F = 1.0 / 298.257223563
-_E2 = _F * (2.0 - _F)
-
-
-def geodetic_to_ecef(lat_deg, lon_deg, alt_m):
-    lat = math.radians(lat_deg)
-    lon = math.radians(lon_deg)
-    s, c = math.sin(lat), math.cos(lat)
-    n = _A / math.sqrt(1.0 - _E2 * s * s)
-    return ((n + alt_m) * c * math.cos(lon),
-            (n + alt_m) * c * math.sin(lon),
-            (n * (1.0 - _E2) + alt_m) * s)
-
-
-def geodetic_to_enu(lat_deg, lon_deg, alt_m, lat0_deg, lon0_deg, alt0_m):
-    """Exact WGS84 geodetic -> local ENU about (lat0, lon0, alt0)."""
-    x, y, z = geodetic_to_ecef(lat_deg, lon_deg, alt_m)
-    x0, y0, z0 = geodetic_to_ecef(lat0_deg, lon0_deg, alt0_m)
-    dx, dy, dz = x - x0, y - y0, z - z0
-    lat0, lon0 = math.radians(lat0_deg), math.radians(lon0_deg)
-    sl, cl = math.sin(lat0), math.cos(lat0)
-    so, co = math.sin(lon0), math.cos(lon0)
-    e = -so * dx + co * dy
-    n = -sl * co * dx - sl * so * dy + cl * dz
-    u = cl * co * dx + cl * so * dy + sl * dz
-    return e, n, u
 
 
 def polygon_area(points):
