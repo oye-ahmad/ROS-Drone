@@ -297,7 +297,8 @@ Lessons carried over from the earlier MAVSDK swarm work:
 
 ## Team
 Zainab Abbasi · Muhammad Ahmad · Mahnoor · Ahmad
-Supervisor: Dr. Muhammad Haroon Yousaf · Industry advisor: Engr. M. Muzammal Shahzad (SkyTech)
 
-## License
-MIT
+Supervisor: Dr. Muhammad Haroon Yousaf 
+
+· Industry advisor: Engr. M. Muzammal Shahzad (SkyTechInn)
+
